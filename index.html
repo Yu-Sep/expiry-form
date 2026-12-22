@@ -488,6 +488,12 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
   var $ = function (id) { return document.getElementById(id); };
   var status = $('status'), form = $('form');
   var data = null, hist = null, selStore = null, sending = false, items = [];
+  // hist：追蹤中的紀錄與每家店記過的品項。
+  //   舊後端一次給全部（lazy=false）；新後端選了店家才拿那一家店的（lazy=true，got 記拿到的店、wait 記正在拿的店、err 記最後一次沒拿到的原因）
+  //   每次 loadForm 成功都換一個新的 hist 物件，舊的請求回來時發現 hist 已經換掉就丟掉
+  var formToken = '';               // loadForm 用的登入資訊，拿店家資料時再用
+  // 送出前等這家店資料的上限（毫秒）；測試可以先設 window.HIST_WAIT_MS 調短
+  function histWaitMs() { var v = +window.HIST_WAIT_MS; return v > 0 ? v : 8000; }
   var mode = 'multi';
   var pickedA = [];                 // 多產品・同效期：[{code, qty}]
   var selCode = null, rowsB = [];   // 同產品・多效期：選中的品項、[{y, m, qty}]
@@ -606,7 +612,8 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
 
   function loadForm(idToken) {
     if (!data) show('讀取店家與品項…');
-    return api({ idToken: idToken }).then(function (res) {
+    formToken = idToken;
+    return api({ idToken: idToken, lazy: 1 }).then(function (res) {
       if (!res.ok) {
         if (res.error === 'not_bound') { lsDel(CACHE_KEY); lsDel(DRAFT_KEY); }
         fatal(errText(res.error));
@@ -616,9 +623,12 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
       if (!res.tags) res.tags = {};
       var first = !data;
       data = res;
-      hist = { active: res.hist || [], codes: res.codes || {} };
+      // 舊後端回整份 hist（陣列）就照舊全部都有；新後端（lazy）選了店家才一家一家拿，以前拿到的作廢
+      if (Array.isArray(res.hist)) hist = { lazy: false, active: res.hist, codes: res.codes || {} };
+      else hist = { lazy: true, active: [], codes: {}, got: {}, wait: {}, err: {} };
       if (first) { render(); setSync('ok', '清單已存到手機，下次打開不用等'); }
       else { refresh(); setSync('ok', '清單已是最新'); }
+      fetchHist(selStore);
     }).catch(function (e) {
       if (data) setSync('bad', '連不上伺服器，先用手機上的清單（送出時會再檢查）');
       else fatal('讀取失敗，請確認網路後重新開啟。\n（' + (e && e.message ? e.message : e) + '）');
@@ -708,6 +718,7 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
     if (has) {
       $('ssel').innerHTML = '<code>' + esc(selStore) + '</code><span>' + esc(storeName(selStore)) + covTag(storeCov(selStore)) + '</span><button type="button" id="schange">更換</button>';
       $('schange').onclick = function () { selStore = null; resetChecks(); renderStore(); renderItems(); rerenderEntry(); $('sq').focus(); };
+      fetchHist(selStore);
       return;
     }
     var q = $('sq').value.trim().toLowerCase();
@@ -730,6 +741,30 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
   $('sq').addEventListener('input', renderStore);
   function rerenderEntry() { if (mode === 'multi') renderA(); else renderB(); }
 
+  /* ---------- 這家店的追蹤中紀錄（新後端：選了店家才拿那一家店的） ---------- */
+  // 這家店的資料好了沒：舊後端永遠好了；新後端要這家店已經拿到
+  function histReady(store) { return !!(hist && store && (!hist.lazy || hist.got[store])); }
+  // 去拿這家店的資料；已經拿到或不需要拿回傳 null，正在拿就回傳同一個（不重複打）。回傳的不會失敗
+  function fetchHist(store) {
+    var h = hist;
+    if (!h || !h.lazy || !store || h.got[store]) return null;
+    if (h.wait[store]) return h.wait[store];
+    var want = String(store).trim().toUpperCase();
+    var p = api({ idToken: formToken, op: 'hist', store: store }).then(function (res) {
+      if (hist !== h || h.got[store]) return;                    // 已經重新讀過清單（或別的請求先拿到了）：丟掉
+      if (!res || res.ok !== true || res.store !== want || !Array.isArray(res.active)) {   // 拿不到：維持「還沒拿到」，記下原因，之後再試
+        h.err[store] = (res && res.ok !== true && res.error) || 'bad';
+        return;
+      }
+      h.active = h.active.filter(function (x) { return x[1] !== want; }).concat(res.active);
+      h.codes[store] = Array.isArray(res.codes) ? res.codes : [];
+      h.got[store] = true; delete h.err[store];
+      if (selStore === store) rerenderEntry();                   // 只重畫品項區，不動正在填的內容和清單
+    }, function () { if (!h.got[store]) h.err[store] = 'net'; }).then(function () { if (h.wait[store] === p) delete h.wait[store]; });
+    h.wait[store] = p;
+    return p;
+  }
+
   /* ---------- 品項搜尋（兩個模式共用；選好店家後，這家店記過的排前面，並標出追蹤中的效期） ---------- */
   function nameOf(code) { for (var i = 0; i < data.products.length; i++) if (data.products[i][0] === code) return data.products[i][1]; return ''; }
   function recentCodes() {
@@ -739,14 +774,14 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
     return rec.filter(nameOf).slice(0, 4);
   }
   function activeAt(store, code) {
-    if (!hist) return [];
+    if (!histReady(store)) return [];
     return hist.active.filter(function (h) { return h[1] === store && h[2] === code; }).sort(function (a, b) { return a[3] < b[3] ? -1 : 1; });
   }
   function tagsAt(store) { return (data && data.tags && data.tags[store]) || []; }
   function speedOf(store, code) { var t = tagsAt(store); for (var i = 0; i < t.length; i++) if (t[i][0] === code) return t[i][1]; return ''; }
   function prodBtn(p, on) {
     var chips = '';
-    if (selStore && hist) {
+    if (histReady(selStore)) {
       var act = activeAt(selStore, p[0]);
       if (act.length) chips = act.map(function (h) { return '<em class="hb">追蹤中 ' + esc(h[3]) + '・' + h[4] + ' 包</em>'; }).join('');
       else if ((hist.codes[selStore] || []).indexOf(p[0]) >= 0) chips = '<em class="hb old">記過</em>';
@@ -761,7 +796,7 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
     var matches = data.products.filter(function (p) { return !q || p[0].toLowerCase().indexOf(q) >= 0 || p[1].toLowerCase().indexOf(q) >= 0; });
     // 選好店家、沒有打字時：這家店的慢銷品排最前面，再來是這家店記過的
     var slow = (!q && selStore) ? tagsAt(selStore).filter(function (t) { return t[1] === '慢' && nameOf(t[0]); }).map(function (t) { return t[0]; }) : [];
-    var mine = (!q && selStore && hist && hist.codes[selStore]) ? hist.codes[selStore].filter(function (c) { return nameOf(c) && slow.indexOf(c) < 0; }) : [];
+    var mine = (!q && histReady(selStore) && hist.codes[selStore]) ? hist.codes[selStore].filter(function (c) { return nameOf(c) && slow.indexOf(c) < 0; }) : [];
     var btns = function (codes) { return codes.map(function (c) { return prodBtn([c, nameOf(c)], isOn(c)); }).join(''); };
     var html;
     if (!matches.length) html = '<div class="none">找不到符合的品項</div>';
@@ -930,7 +965,7 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
 
   /* ---------- 重複記錄提示：這家店同品項同效期已經在追蹤 ---------- */
   function findDup(it) {
-    if (!hist || !selStore) return null;
+    if (!histReady(selStore)) return null;
     var ym = it.y + '/' + pad2(it.m);
     for (var i = 0; i < hist.active.length; i++) {
       var h = hist.active[i];
@@ -941,7 +976,7 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
   function inItems(it) { return items.some(function (x) { return x.code === it.code && x.y === it.y && x.m === it.m; }); }
   // 加入清單前先檢查；有重複就問業代，選好後才加入並執行 done
   function addChecked(list, done) {
-    var canCheck = !!(hist && selStore);
+    var canCheck = histReady(selStore);
     var conflicts = [];
     list.forEach(function (it) {
       it.checked = canCheck;
@@ -1012,9 +1047,12 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
   form.addEventListener('submit', function (ev) {
     ev.preventDefault();
     if (sending || !data) return;
+    if ($('sheet').querySelector('[data-nohist]')) return;       // 「沒辦法檢查」的視窗還開著（例如按了鍵盤的「前往」）：等他選完
     submitForm();
   });
-  function submitForm() {
+  // waited：這家店的資料已經等過一次（還是沒拿到、又有沒檢查過的品項就先問業代）
+  // skip：業代選了「不檢查，直接送出」
+  function submitForm(waited, skip) {
     clearErr();
     if (!selStore) { err('請選擇店家。', false, 'err2'); showErr('err2'); return; }
     // 下方輸入區還有選好但沒按「加入清單」的，順手加進去；有問題就停下來
@@ -1022,20 +1060,24 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
     if (pending) {
       addChecked(pending, function () {
         if (mode === 'multi') { pickedA = []; renderA(); } else { selCode = null; rowsB = [newRow()]; renderB(); }
-        submitForm();
+        submitForm(waited, skip);
       });
       return;
     } else if (!$('errA').hidden || !$('errB').hidden) { showErr($('errA').hidden ? 'errB' : 'errA'); return; }
     if (!items.length) { err('請先加入至少一筆品項。', false, 'err2'); showErr('err2'); return; }
+    // 這家店的資料還沒拿到：先等一下（最多 histWaitMs()），回來後再跑一次
+    if (hist && hist.lazy && !histReady(selStore) && !waited) { waitHist(); return; }
+    // 2026/12/22 review 後：沒辦法檢查重複時先問業代（以前是不檢查、直接送，業代不知道）
+    if (hist && hist.lazy && !histReady(selStore) && !skip && items.some(function (it) { return !it.checked; })) { askNoHist(); return; }
     // 選店家之前（或清單還沒更新時）加入的品項，送出前補做重複檢查
-    if (hist) {
+    if (histReady(selStore)) {
       var conflicts = [];
       items.forEach(function (it) { if (it.checked) return; it.checked = true; var r = findDup(it); if (r) conflicts.push({ it: it, r: r }); });
       if (conflicts.length) {
         askDup(conflicts, function (ch) {
           if (ch === 'cancel') { conflicts.forEach(function (c) { c.it.checked = false; }); return; }
           if (ch === 'update') conflicts.forEach(function (c) { c.it.upd = c.r.id; c.it.oldQty = c.r.qty; });
-          renderItems(); submitForm();
+          renderItems(); submitForm(waited, skip);
         });
         return;
       }
@@ -1050,6 +1092,51 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
         liff.closeWindow();
       });
     }).catch(function (e) { fallback(text, '沒辦法自動送出（' + (e && e.message ? e.message : e) + '）。請複製下面的文字，貼到聊天室傳送：'); });
+  }
+
+  // 送出前等這家店的資料：送出鈕顯示「檢查重複中…」並停用，回來（或逾時）後重新送出一次
+  function waitHist() {
+    var store = selStore, h = hist, done = false;
+    sending = true; $('submit').disabled = true; $('submit').textContent = '檢查重複中…';
+    var p = fetchHist(store) || Promise.resolve();
+    var timer = setTimeout(function () {
+      if (h.wait[store] === p) delete h.wait[store];             // 逾時：之後換店再選回來會重新拿
+      if (!h.got[store] && h.err[store] !== 'invalid_token') h.err[store] = 'timeout';
+      finish();
+    }, histWaitMs());
+    p.then(finish);
+    function finish() {
+      if (done) return;
+      done = true; clearTimeout(timer);
+      sending = false; $('submit').disabled = false; renderItems();
+      // 等的時候業代又按了「加入清單」、正在回答重複提示：不自動送出，讓他答完再按一次送出
+      if (!$('sheet').hidden) return;
+      // 等的時候換了店家或重新讀過清單：照新的店家重新來（新的店家還沒拿到會再等一次）
+      submitForm(selStore === store && hist === h);
+    }
+  }
+
+  // 2026/12/22 review 後：沒辦法檢查重複時先問業代。開這張視窗時送出鈕已經是平常的樣子，取消只要關視窗
+  function askNoHist() {
+    var store = selStore, h = hist, expired = h.err[store] === 'invalid_token';
+    var n = items.filter(function (it) { return !it.checked; }).length, name = esc(storeName(store));
+    openSheet((expired
+      ? '<b class="sh-t">登入資訊過期了，沒辦法檢查有沒有重複</b>' +
+        '<p class="sh-s">表單開得比較久，登入資訊已經過期，拿不到「' + name + '」目前追蹤中的紀錄。請把表單關掉再重新打開：加入清單的 ' + items.length + ' 筆會留著，上方會問你要不要「接著填」，再送出一次就會檢查。</p>'
+      : '<b class="sh-t">沒辦法檢查有沒有重複</b>' +
+        '<p class="sh-s">連線不穩，沒有拿到「' + name + '」目前追蹤中的紀錄，所以沒辦法幫你看這 ' + n + ' 筆是不是已經記過。</p>' +
+        '<button type="button" class="sh-pri" data-nohist="retry">再試一次</button>') +
+      '<button type="button" class="sh-sec" data-nohist="send">不檢查，直接送出</button>' +
+      '<p class="sh-note">同品項、同效期如果已經記過，會變成兩筆。</p>' +
+      '<button type="button" class="sh-txt" data-nohist="cancel">取消，先不送</button>');
+    $('sheet').querySelectorAll('[data-nohist]').forEach(function (b) {
+      b.onclick = function () {
+        var w = b.getAttribute('data-nohist'), same = selStore === store && hist === h;
+        closeSheet();
+        if (w === 'retry') submitForm();
+        else if (w === 'send') submitForm(same, same);           // 換了店家或重新讀過清單：照現在的重新來
+      };
+    });
   }
 
   function fallback(text, msg) {
