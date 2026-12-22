@@ -491,7 +491,9 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
   // hist：追蹤中的紀錄與每家店記過的品項。
   //   舊後端一次給全部（lazy=false）；新後端選了店家才拿那一家店的（lazy=true，got 記拿到的店、wait 記正在拿的店、err 記最後一次沒拿到的原因）
   //   每次 loadForm 成功都換一個新的 hist 物件，舊的請求回來時發現 hist 已經換掉就丟掉
+  //   hist 是 null：先用手機上存的清單畫出表單，但最新清單還沒讀回來（或讀失敗）
   var formToken = '';               // loadForm 用的登入資訊，拿店家資料時再用
+  var listsP = null;                // 正在讀最新清單的那一次（loadLists），讀完或等太久就清掉
   // 送出前等這家店資料的上限（毫秒）；測試可以先設 window.HIST_WAIT_MS 調短
   function histWaitMs() { var v = +window.HIST_WAIT_MS; return v > 0 ? v : 8000; }
   var mode = 'multi';
@@ -605,11 +607,18 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
     else if (START.ph) phStart(idToken, START.ph);
     else if (START.task) startTask(idToken, START.task, START.s);
     else if (START.store) startProc(idToken, START.store, START.tab);
-    else loadForm(idToken);
+    else loadLists();
   }).catch(function (e) {
     fatal('無法啟動表單：' + (e && e.message ? e.message : e) + '\n請管理員確認 LIFF ID 與 Apps Script 網址。');
   });
 
+  // 讀最新清單；正在讀就回傳同一個（不重複打）。回傳的不會失敗
+  function loadLists() {
+    if (listsP) return listsP;
+    var p = liffReady.then(function (t) { return loadForm(liff.getIDToken() || t); }).then(null, function () {}).then(function () { if (listsP === p) listsP = null; });
+    listsP = p;
+    return p;
+  }
   function loadForm(idToken) {
     if (!data) show('讀取店家與品項…');
     formToken = idToken;
@@ -763,6 +772,12 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
     }, function () { if (!h.got[store]) h.err[store] = 'net'; }).then(function () { if (h.wait[store] === p) delete h.wait[store]; });
     h.wait[store] = p;
     return p;
+  }
+
+  // 送出前要的這家店資料。最新清單還沒讀回來（hist 是 null）就先等它，失敗過就重讀一次，再拿這家店的。回傳的不會失敗
+  function needHist(store) {
+    if (hist) return fetchHist(store) || Promise.resolve();
+    return loadLists().then(function () { return hist ? fetchHist(store) : null; });
   }
 
   /* ---------- 品項搜尋（兩個模式共用；選好店家後，這家店記過的排前面，並標出追蹤中的效期） ---------- */
@@ -1053,6 +1068,7 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
   // waited：這家店的資料已經等過一次（還是沒拿到、又有沒檢查過的品項就先問業代）
   // skip：業代選了「不檢查，直接送出」
   function submitForm(waited, skip) {
+    if (form.hidden) return;                                     // 等的時候整張表單已經停用（例如登入過期、綁定被取消）
     clearErr();
     if (!selStore) { err('請選擇店家。', false, 'err2'); showErr('err2'); return; }
     // 下方輸入區還有選好但沒按「加入清單」的，順手加進去；有問題就停下來
@@ -1065,10 +1081,11 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
       return;
     } else if (!$('errA').hidden || !$('errB').hidden) { showErr($('errA').hidden ? 'errB' : 'errA'); return; }
     if (!items.length) { err('請先加入至少一筆品項。', false, 'err2'); showErr('err2'); return; }
-    // 這家店的資料還沒拿到：先等一下（最多 histWaitMs()），回來後再跑一次
-    if (hist && hist.lazy && !histReady(selStore) && !waited) { waitHist(); return; }
+    // 這家店的資料還沒拿到（包含最新清單還沒讀回來、讀失敗）：先等一下（最多 histWaitMs()），回來後再跑一次
+    // 2026/12/22 下午：以前 hist 是 null（還在用手機上存的清單）時不等也不問，直接送出，可能記成兩筆
+    if (!histReady(selStore) && !waited) { waitHist(); return; }
     // 2026/12/22 review 後：沒辦法檢查重複時先問業代（以前是不檢查、直接送，業代不知道）
-    if (hist && hist.lazy && !histReady(selStore) && !skip && items.some(function (it) { return !it.checked; })) { askNoHist(); return; }
+    if (!histReady(selStore) && !skip && items.some(function (it) { return !it.checked; })) { askNoHist(); return; }
     // 選店家之前（或清單還沒更新時）加入的品項，送出前補做重複檢查
     if (histReady(selStore)) {
       var conflicts = [];
@@ -1098,10 +1115,14 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
   function waitHist() {
     var store = selStore, h = hist, done = false;
     sending = true; $('submit').disabled = true; $('submit').textContent = '檢查重複中…';
-    var p = fetchHist(store) || Promise.resolve();
+    var p = needHist(store);
     var timer = setTimeout(function () {
-      if (h.wait[store] === p) delete h.wait[store];             // 逾時：之後換店再選回來會重新拿
-      if (!h.got[store] && h.err[store] !== 'invalid_token') h.err[store] = 'timeout';
+      var c = hist;                                              // 一開始是 null 的話，等的時候可能已經讀回來了
+      if (!c) listsP = null;                                     // 最新清單逾時：按「再試一次」會重新讀
+      else if (c.lazy) {
+        delete c.wait[store];                                    // 逾時：之後換店再選回來會重新拿
+        if (!c.got[store] && c.err[store] !== 'invalid_token') c.err[store] = 'timeout';
+      }
       finish();
     }, histWaitMs());
     p.then(finish);
@@ -1112,13 +1133,14 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
       // 等的時候業代又按了「加入清單」、正在回答重複提示：不自動送出，讓他答完再按一次送出
       if (!$('sheet').hidden) return;
       // 等的時候換了店家或重新讀過清單：照新的店家重新來（新的店家還沒拿到會再等一次）
-      submitForm(selStore === store && hist === h);
+      // 一開始是 null、等的時候讀回來了：同一次等待裡已經去拿過這家店的，算等過了
+      submitForm(selStore === store && (hist === h || !h));
     }
   }
 
   // 2026/12/22 review 後：沒辦法檢查重複時先問業代。開這張視窗時送出鈕已經是平常的樣子，取消只要關視窗
   function askNoHist() {
-    var store = selStore, h = hist, expired = h.err[store] === 'invalid_token';
+    var store = selStore, h = hist, expired = !!h && h.err[store] === 'invalid_token';
     var n = items.filter(function (it) { return !it.checked; }).length, name = esc(storeName(store));
     openSheet((expired
       ? '<b class="sh-t">登入資訊過期了，沒辦法檢查有沒有重複</b>' +
@@ -1617,7 +1639,7 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
     var c = lsGet(CACHE_KEY);
     if (c && c.stores && c.products) { data = fromCache(c); render(); setSync('busy', '背景更新清單中…'); }
     if (!code) window.scrollTo(0, 0);
-    loadForm(liff.getIDToken());
+    loadLists();
   }
 
   /* =====================================================================
