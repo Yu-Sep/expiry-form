@@ -5,6 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>菸品效期小幫手</title>
 <script>
+  // 2026/12/23 健檢後修正（規格在 製作工具_之後修改用\規格_健檢後修正_2026-12-23.md）：新增表單先擋超過 30 筆（可分兩次送）、停售品項標紅、送出後 10 分鐘內可以拿回來接著填、
+  //       選好的店不在清單時說明原因、草稿認人；處理頁「完成送出」和照片重送不會重複算、數量上限 99,999；系統忙的時候說清楚資料還沒有存
   // 版本：2026-12-17（實銷活動盤點頁 ?rs=任務編號&s=店家代碼；每一次只能在「盤點日～最晚期限」之間盤，太早、逾期都不能送）
   //       2026-12 m4（鋪貨進度頁 ?ph=任務編號）
   //       2026-12 m3（活動進度頁 ?prog=任務編號&s=店家代碼；定期盤點頁 ?pc=任務編號）
@@ -79,6 +81,8 @@
   .items .it b{font-size:15px}
   .items .it small{display:block;color:var(--ink2);font-size:13px}
   .items .it button{border:1px solid var(--rule);background:var(--surface);border-radius:8px;padding:8px 12px;font:inherit;font-size:13px;color:var(--bad)}
+  .items .it.bad{background:var(--bad-bg)}
+  .updtag.bad{background:var(--surface);color:var(--bad)}
   .updtag{display:inline-block;margin-top:4px;font-size:12px;font-weight:700;padding:1px 7px;border-radius:4px;background:#DCEBF5;color:#1F5E8A}
   .entry{margin-top:16px;padding:12px;border:1px dashed var(--ink3);border-radius:12px}
   .seg{display:grid;grid-template-columns:1fr 1fr;gap:4px;padding:4px;border-radius:12px;background:#E3E8E4}
@@ -395,6 +399,7 @@
     <div id="draft" class="draft" hidden></div>
     <p class="who">業代：<b id="rep"></b></p>
     <span class="lbl">店家</span>
+    <p id="snote" class="err warn" style="margin:0 0 8px" hidden></p>
     <div id="ssel" class="sel" hidden></div>
     <input id="sq" type="search" placeholder="輸入店家代碼後幾碼或店名搜尋" aria-label="搜尋店家">
     <div id="srecent" class="recent"></div>
@@ -403,6 +408,7 @@
     <span class="lbl">本次要記錄的品項 <span id="cnt"></span></span>
     <div id="items" class="items" hidden></div>
     <p id="items-empty" class="hint">還沒有加入任何品項。在下面選好後按「加入清單」，可以重複加入不同批。</p>
+    <button type="button" id="resend" class="morebtn" hidden></button>
 
     <div class="entry">
       <div class="seg" role="tablist" aria-label="輸入方式">
@@ -505,6 +511,11 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
   var P = null;
   // 手機上只存「店家、品項清單」與「沒送出的草稿」，不存任何效期紀錄
   var CACHE_KEY = 'expiry-lists-v1', DRAFT_KEY = 'expiry-form-draft-v1';
+  // 2026/12/23 健檢後修正：送出後不直接丟掉，另外留一份「剛送出的」（SENT_KEY），10 分鐘內再打開表單可以拿回來接著填
+  var SENT_KEY = 'expiry-form-sent-v1', SENT_KEEP_MS = 10 * 60000;
+  var sentLast = null, sentDone = false;   // 上一次送出的那幾筆；這一頁已經送出成功（之後不再存草稿）
+  var goneMsg = '';                        // 選好的店突然不在清單裡時的說明；重新選好店家就清掉
+  var SEND_MAX = 30, QTY_MAX = 99999;      // 和後端 addRecord_ 的上限一樣
 
   function lsGet(k) { try { var v = localStorage.getItem(k); return v ? JSON.parse(v) : null; } catch (e) { return null; } }
   function lsSet(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
@@ -527,7 +538,7 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
     no_changes: '沒有需要送出的變更。',
     nothing_changed: '這些品項的狀態已經是你選的了（可能剛才已經送出過）。請關閉後重新開啟看看。',
     server_error: '伺服器發生錯誤，請稍後再試；一直失敗請通知管理員。',
-    busy: '系統正忙（可能有人同時在存資料），請過幾秒再送一次。',
+    busy: '系統正忙，請稍後再試。',
     no_task: '找不到這個任務，或任務還沒開始。\n請回聊天室打「任務」看目前的任務。',
     not_in_task: '這個任務裡沒有你負責的店（或這家店不在任務名單裡）。',
     task_closed: '這個任務已經關閉了。',
@@ -541,6 +552,11 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
     cvs_no_collect: 'CVS 下架後由門市自行物流退貨，不用回報回收。'
   };
   function errText(code) { return ERRS[code] || ('發生錯誤：' + code); }
+  // 2026/12/23 健檢後修正：「存資料」的動作失敗時用這個。拿不到鎖、伺服器出錯時講清楚還沒存（讀取失敗照舊用 errText）
+  function isBusyErr(code) { return code === 'busy' || code === 'server_error'; }
+  function saveErr(code) { return isBusyErr(code) ? '系統正忙，資料還沒有存，請稍後再按一次。' + (code === 'server_error' ? '\n一直失敗請通知管理員。' : '') : errText(code); }
+  // 防重送的編號：同一次送出重按時用同一個，後端看到做過的就直接回上次的結果
+  function newRid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
   function api(body) {
     return fetch(API_URL + '?action=liff', {
       method: 'POST',
@@ -624,19 +640,19 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
     formToken = idToken;
     return api({ idToken: idToken, lazy: 1 }).then(function (res) {
       if (!res.ok) {
-        if (res.error === 'not_bound') { lsDel(CACHE_KEY); lsDel(DRAFT_KEY); }
+        if (res.error === 'not_bound') { lsDel(CACHE_KEY); lsDel(DRAFT_KEY); lsDel(SENT_KEY); }
         fatal(errText(res.error));
         return;
       }
       lsSet(CACHE_KEY, { rep: res.rep, repCode: res.repCode, stores: res.stores, products: res.products, recent: res.recent, recentStores: res.recentStores, tags: res.tags || {}, t: Date.now() });
       if (!res.tags) res.tags = {};
-      var first = !data;
+      var first = !data, old = data;
       data = res;
       // 舊後端回整份 hist（陣列）就照舊全部都有；新後端（lazy）選了店家才一家一家拿，以前拿到的作廢
       if (Array.isArray(res.hist)) hist = { lazy: false, active: res.hist, codes: res.codes || {} };
       else hist = { lazy: true, active: [], codes: {}, got: {}, wait: {}, err: {} };
       if (first) { render(); setSync('ok', '清單已存到手機，下次打開不用等'); }
-      else { refresh(); setSync('ok', '清單已是最新'); }
+      else { refresh(old); setSync('ok', '清單已是最新'); }
       fetchHist(selStore);
     }).catch(function (e) {
       if (data) setSync('bad', '連不上伺服器，先用手機上的清單（送出時會再檢查）');
@@ -675,44 +691,89 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
     return m;
   }
   function scrollToEntry() { setTimeout(function () { var el = $('xrows'); if (el) el.scrollIntoView({ block: 'center' }); }, 60); }
-  // 背景拿到最新清單後更新畫面（不動業代正在填的內容）
-  function refresh() {
+  // 背景拿到最新清單後更新畫面（不動業代正在填的內容）。old：更新前的清單（查店名、看是不是換了人）
+  function refresh(old) {
     $('rep').textContent = data.rep;
-    if (selStore && !storeName(selStore)) selStore = null;
+    if (old && old.repCode && data.repCode && old.repCode !== data.repCode) dropOthers();
+    if (selStore && !storeName(selStore)) {
+      var nm = ''; ((old && old.stores) || []).forEach(function (st) { if (st[0] === selStore) nm = st[1]; });
+      var c0 = selStore; selStore = null; resetChecks(); storeGone(c0, nm);
+    }
+    // 正在選、還沒加入清單的品項停售了：拿掉並說明（加入清單的留著標紅，讓業代自己移除）
+    var off = pickedA.filter(function (p) { return !nameOf(p.code); }).map(function (p) { return p.code; });
+    pickedA = pickedA.filter(function (p) { return nameOf(p.code); });
+    if (selCode && !nameOf(selCode)) { off.push(selCode); selCode = null; }
     var forced = applyStart();
     renderStore();
     if (forced) setMode(forced, true);
     else if (mode === 'multi') renderA(); else renderB();
     renderItems();
+    if (off.length) err(off.join('、') + ' 已經停售，從剛才點選的品項裡拿掉了。', true, mode === 'multi' ? 'errA' : 'errB');
     if (forced) scrollToEntry();
   }
 
   /* ---------- 草稿（加入清單的品項自動存在手機上，誤關表單後可以接著填） ---------- */
+  // 2026/12/23 健檢後修正：草稿記下業代代碼，同一支手機換人登入就不帶給別人
+  function draftOf(list) { return { store: selStore, sname: selStore ? storeName(selStore) : '', repCode: data.repCode || '', items: list, t: Date.now() }; }
+  function otherRep(d) { return !!(d.repCode && data.repCode && d.repCode !== data.repCode); }
   function saveDraft() {
+    if (sentDone) return;                                        // 已經送出成功：背景更新清單時不要又存成「沒送出」
     if (items.length) {
-      lsSet(DRAFT_KEY, { store: selStore, items: items, t: Date.now() });
+      lsSet(DRAFT_KEY, draftOf(items));
       if (draftOffer) { draftOffer = null; $('draft').hidden = true; }
+      if (sentLast) { sentLast = null; lsDel(SENT_KEY); }        // 開始填新的：上一次送出的就不留了
     } else if (!draftOffer) lsDel(DRAFT_KEY);
   }
   function offerDraft() {
+    var sl = lsGet(SENT_KEY), age = sl ? Date.now() - (sl.t || 0) : 0;
+    if (sl && sl.items && sl.items.length && age >= 0 && age < SENT_KEEP_MS && !otherRep(sl)) sentLast = sl;
+    else { sentLast = null; lsDel(SENT_KEY); }
     var d = lsGet(DRAFT_KEY);
-    if (!d || !d.items || !d.items.length || !(Date.now() - (d.t || 0) < 7 * 86400000)) { lsDel(DRAFT_KEY); return; }
+    if (!d || !d.items || !d.items.length || !(Date.now() - (d.t || 0) < 7 * 86400000) || otherRep(d)) { lsDel(DRAFT_KEY); return; }
     draftOffer = d;
     var w = new Date(d.t + 8 * 3600000);
     var when = (w.getUTCMonth() + 1) + '/' + w.getUTCDate() + ' ' + pad2(w.getUTCHours()) + ':' + pad2(w.getUTCMinutes());
     $('draft').innerHTML = '<div><b>上次還有 ' + d.items.length + ' 筆沒送出</b><small>' + (d.store && storeName(d.store) ? esc(storeName(d.store)) + '・' : '') + when + ' 自動存的草稿</small></div>' +
       '<div class="dbtns"><button type="button" id="dUse">接著填</button><button type="button" id="dDrop">清掉</button></div>';
     $('draft').hidden = false;
-    $('dUse').onclick = function () {
-      var d0 = draftOffer; draftOffer = null; $('draft').hidden = true;
-      if (d0.store && storeName(d0.store) && d0.store !== selStore) { selStore = d0.store; resetChecks(); renderStore(); }
-      d0.items.forEach(function (it) {
-        if (!nameOf(it.code)) return;
-        pushItem({ code: it.code, name: nameOf(it.code), y: it.y, m: it.m, qty: it.qty, upd: it.upd, oldQty: it.oldQty, checked: !!it.upd });
-      });
-      renderItems(); rerenderEntry();
-    };
+    $('dUse').onclick = function () { fillFrom(draftOffer, true); renderItems(); rerenderEntry(); };
     $('dDrop').onclick = function () { draftOffer = null; $('draft').hidden = true; lsDel(DRAFT_KEY); };
+  }
+  // 把存著的品項放回待送清單。keepUpd：店家沒變時保留「更新 #」（店家不一樣就一定清掉，免得帶著別家店的編號）
+  function fillFrom(d0, keepUpd) {
+    draftOffer = null; $('draft').hidden = true;
+    if (d0.store && storeName(d0.store)) {
+      if (d0.store !== selStore) { selStore = d0.store; resetChecks(); renderStore(); }
+    } else if (d0.store && !selStore && hist) storeGone(d0.store, d0.sname);
+    var keep = keepUpd && !!selStore && d0.store === selStore;
+    d0.items.forEach(function (it) {
+      pushItem({ code: it.code, name: nameOf(it.code) || it.name || '', y: it.y, m: it.m, qty: it.qty, upd: keep ? it.upd : undefined, oldQty: keep ? it.oldQty : undefined, checked: keep && !!it.upd, dr: d0.repCode || '' });
+    });
+  }
+  // 上一次送出的（10 分鐘內）：待送清單是空的時候才放一顆按鈕，不跳視窗
+  function renderResend() {
+    var b = $('resend'), on = !!sentLast && !items.length && !sentDone;
+    b.hidden = !on;
+    if (!on) return;
+    var w = new Date(sentLast.t + 8 * 3600000), nm = sentLast.sname || sentLast.store || '';
+    b.textContent = '上一次送出的 ' + sentLast.items.length + ' 筆（' + (nm ? nm + '・' : '') + pad2(w.getUTCHours()) + ':' + pad2(w.getUTCMinutes()) + '）：如果機器人回覆沒有記到，可以按這裡接著填';
+  }
+  $('resend').onclick = function () {
+    var s0 = sentLast, rest = draftOffer; if (!s0) return;
+    sentLast = null; lsDel(SENT_KEY);
+    fillFrom(s0, false);                                         // 可能其實有記到：不帶「更新 #」，送出前重新檢查重複
+    if (rest && rest.store === s0.store) fillFrom(rest, true);   // 分兩次送剩下的那些，一起放回來才不會不見
+    renderItems(); rerenderEntry();
+  };
+  // 拿到最新清單才發現換了人（手機上存的是別人的清單）：前一位的草稿、上一次送出的都不留
+  function dropOthers() {
+    if (draftOffer && otherRep(draftOffer)) { draftOffer = null; $('draft').hidden = true; $('draft').innerHTML = ''; lsDel(DRAFT_KEY); }
+    if (sentLast && otherRep(sentLast)) { sentLast = null; lsDel(SENT_KEY); }
+    items = items.filter(function (it) { return !it.dr || it.dr === data.repCode; });
+  }
+  function storeGone(code, name) {
+    goneMsg = '「' + (name ? name + ' ' : '') + code + '」已經不在你的店家清單（可能關店、換了代碼或換人負責）。請重新選店家。';
+    $('snote').textContent = goneMsg; $('snote').hidden = false;
   }
 
   /* ---------- 店家 ---------- */
@@ -725,6 +786,7 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
     var has = !!selStore;
     $('ssel').hidden = !has; $('sq').hidden = has; $('slist').hidden = has; $('srecent').hidden = has;
     if (has) {
+      goneMsg = ''; $('snote').hidden = true;
       $('ssel').innerHTML = '<code>' + esc(selStore) + '</code><span>' + esc(storeName(selStore)) + covTag(storeCov(selStore)) + '</span><button type="button" id="schange">更換</button>';
       $('schange').onclick = function () { selStore = null; resetChecks(); renderStore(); renderItems(); rerenderEntry(); $('sq').focus(); };
       fetchHist(selStore);
@@ -888,7 +950,7 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
     var y = +$('yearA').value, m = +$('monthA').value;
     if (!m) { err('請選擇這一批的到期月份。', false, 'errA'); return null; }
     var bad = checkYM(y, m); if (bad) { err(bad, false, 'errA'); return null; }
-    for (var i = 0; i < pickedA.length; i++) if (!(pickedA[i].qty >= 1)) { err(pickedA[i].code + ' 的數量至少 1 包。', false, 'errA'); return null; }
+    for (var i = 0; i < pickedA.length; i++) if (!(pickedA[i].qty >= 1)) { err(pickedA[i].code + ' 的數量至少 1 包。', false, 'errA'); return null; } else if (pickedA[i].qty > QTY_MAX) { err(pickedA[i].code + ' 的數量最多 99,999 包。', false, 'errA'); return null; }
     if (!confirmFar([{ y: y, m: m }], 'errA')) return null;
     return pickedA.map(function (p) { return { code: p.code, name: nameOf(p.code), y: y, m: m, qty: p.qty }; });
   }
@@ -947,6 +1009,7 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
       if (!rowsB[i].m) { if (rowsB.length > 1) { err('效期 ' + (i + 1) + ' 還沒選月份，請選好或按「移除」。', false, 'errB'); return null; } continue; }
       var bad = checkYM(rowsB[i].y, rowsB[i].m); if (bad) { err('效期 ' + (i + 1) + '：' + bad, false, 'errB'); return null; }
       if (!(rowsB[i].qty >= 1)) { err('效期 ' + (i + 1) + ' 的數量至少 1 包。', false, 'errB'); return null; }
+      if (rowsB[i].qty > QTY_MAX) { err('效期 ' + (i + 1) + ' 的數量最多 99,999 包。', false, 'errB'); return null; }
     }
     if (!confirmFar(rows, 'errB')) return null;
     return rows.map(function (r) { return { code: selCode, name: nameOf(selCode), y: r.y, m: r.m, qty: r.qty }; });
@@ -1034,18 +1097,27 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
   });
 
   /* ---------- 待送出清單 ---------- */
+  // 2026/12/23 健檢後修正：後端只要有一筆不收就整批不記，所以會被退回的先標紅、擋住送出
+  function itemBad(it) {
+    if (!nameOf(it.code)) return '這個品項已停售';
+    if (checkYM(it.y, it.m)) return '到期年月早於本月';
+    if (!(it.qty >= 1 && it.qty <= QTY_MAX)) return '數量要在 1～99,999 包';
+    return '';
+  }
   function renderItems() {
-    var has = items.length > 0;
+    var has = items.length > 0, nBad = 0;
     $('items').hidden = !has; $('items-empty').hidden = has;
     $('cnt').textContent = has ? '（' + items.length + ' 筆）' : '';
     $('items').innerHTML = items.map(function (it, i) {
-      return '<div class="it"><div><b>' + esc(it.code) + ' ' + esc(it.name) + '</b><small>到期 ' + it.y + '/' + pad2(it.m) + '　' + it.qty + ' 包</small>' +
-        (it.upd ? '<span class="updtag">更新 #' + it.upd + '：' + it.oldQty + ' → ' + it.qty + ' 包</span>' : '') + '</div><button type="button" data-rm="' + i + '">移除</button></div>';
+      var bad = itemBad(it); if (bad) nBad++;
+      return '<div class="it' + (bad ? ' bad' : '') + '"><div><b>' + esc(it.code) + ' ' + esc(it.name) + '</b><small>到期 ' + it.y + '/' + pad2(it.m) + '　' + it.qty + ' 包</small>' +
+        (it.upd ? '<span class="updtag">更新 #' + it.upd + '：' + it.oldQty + ' → ' + it.qty + ' 包</span>' : '') +
+        (bad ? '<span class="updtag bad">' + bad + '，請移除</span>' : '') + '</div><button type="button" data-rm="' + i + '">移除</button></div>';
     }).join('');
     var u = items.filter(function (i) { return i.upd; }).length;
-    $('fcount').innerHTML = has ? '本次 <b>' + items.length + '</b> 筆' + (u ? '（更新 ' + u + '）' : '') : '還沒有加入品項';
+    $('fcount').innerHTML = has ? '本次 <b>' + items.length + '</b> 筆' + (u ? '（更新 ' + u + '）' : '') + (nBad ? '・<b style="color:var(--bad)">' + nBad + ' 筆要先移除</b>' : '') : '還沒有加入品項';
     if (!sending) $('submit').textContent = has ? '送出 ' + items.length + ' 筆' : '送出紀錄';
-    saveDraft();
+    saveDraft(); renderResend();
   }
   $('items').addEventListener('click', function (e) {
     var b = e.target.closest ? e.target.closest('[data-rm]') : null;
@@ -1070,7 +1142,7 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
   function submitForm(waited, skip) {
     if (form.hidden) return;                                     // 等的時候整張表單已經停用（例如登入過期、綁定被取消）
     clearErr();
-    if (!selStore) { err('請選擇店家。', false, 'err2'); showErr('err2'); return; }
+    if (!selStore) { err((goneMsg ? goneMsg.replace('請重新選店家。', '') + '\n' : '') + '請選擇店家。', false, 'err2'); showErr('err2'); return; }
     // 下方輸入區還有選好但沒按「加入清單」的，順手加進去；有問題就停下來
     var pending = mode === 'multi' ? readA(true) : readB(true);
     if (pending) {
@@ -1099,13 +1171,40 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
         return;
       }
     }
+    var bads = items.filter(itemBad);
+    if (bads.length) {
+      err('有 ' + bads.length + ' 筆不能送出，請先在上面的清單按「移除」，再送出其他品項：\n' + bads.map(function (it) { return it.code + ' ' + it.y + '/' + pad2(it.m) + '：' + itemBad(it); }).join('\n'), false, 'err2');
+      showErr('err2'); return;
+    }
+    if (items.length > SEND_MAX) { askSplit(); return; }
+    sendItems(items);
+  }
+
+  // 一次最多 30 筆（後端超過就整批不收）：問業代要不要先送前 30 筆，剩下的留成草稿
+  function askSplit() {
+    var n = items.length;
+    openSheet('<b class="sh-t">一次最多送 ' + SEND_MAX + ' 筆</b>' +
+      '<p class="sh-s">現在有 ' + n + ' 筆，請分兩次送。</p>' +
+      '<button type="button" class="sh-pri" data-split="send">先送前 ' + SEND_MAX + ' 筆</button>' +
+      '<p class="sh-note">剩下 ' + (n - SEND_MAX) + ' 筆會留在這支手機。送出後再打開表單，按「接著填」就能送。</p>' +
+      '<button type="button" class="sh-txt" data-split="cancel">取消，回去修改</button>');
+    $('sheet').querySelectorAll('[data-split]').forEach(function (b) {
+      b.onclick = function () { closeSheet(); if (b.getAttribute('data-split') === 'send' && !sending) sendItems(items.slice(0, SEND_MAX), items.slice(SEND_MAX)); };
+    });
+  }
+
+  // list：這次要送的；rest：分兩次送時留到下次的
+  function sendItems(list, rest) {
+    var sent = draftOf(list);
     var text = '新增紀錄\n店家：' + selStore + ' ' + storeName(selStore) + '\n' +
-      items.map(function (it) { return (it.upd ? '更新：#' + it.upd + ' ' : '品項：') + it.code + ' ' + it.name + '｜' + it.y + '/' + pad2(it.m) + '｜' + it.qty + ' 包'; }).join('\n');
+      list.map(function (it) { return (it.upd ? '更新：#' + it.upd + ' ' : '品項：') + it.code + ' ' + it.name + '｜' + it.y + '/' + pad2(it.m) + '｜' + it.qty + ' 包'; }).join('\n');
     sending = true; $('submit').disabled = true; $('submit').textContent = '送出中…';
     liffReady.then(function () {
       if (!liff.isInClient()) { fallback(text, '這個表單在 LINE 以外開啟時無法直接送出。請複製下面的文字，貼到與機器人的聊天室傳送：'); return; }
       return liff.sendMessages([{ type: 'text', text: text }]).then(function () {
-        lsDel(DRAFT_KEY);
+        sent.t = Date.now(); lsSet(SENT_KEY, sent);
+        if (rest && rest.length) lsSet(DRAFT_KEY, draftOf(rest)); else lsDel(DRAFT_KEY);
+        sentDone = true;
         liff.closeWindow();
       });
     }).catch(function (e) { fallback(text, '沒辦法自動送出（' + (e && e.message ? e.message : e) + '）。請複製下面的文字，貼到聊天室傳送：'); });
@@ -1183,7 +1282,7 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
     api({ idToken: idToken, op: 'store', store: store }).then(function (res) {
       if (!res.ok) { fatal(errText(res.error)); return; }
       P = { data: res, tab: tab, edits: {}, sending: false, confirmDel: false, openNyet: false, ph: {},
-        noteD: copyNotes(res.notes), noteDirty: false, noteQ: '', noteSaving: false, noteSavedAt: '' };
+        noteD: copyNotes(res.notes), noteDirty: false, noteQ: '', noteSaving: false, noteSavedAt: '', rid: '', ridSig: '', phTry: null };
       renderProc();
       status.hidden = true; $('proc').hidden = false; $('pbar').hidden = false; $('again').hidden = false;
     }).catch(function (e) {
@@ -1321,13 +1420,14 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
     if (v === x.status) delete P.edits[x.id]; else P.edits[x.id] = { status: v };
     P.confirmDel = false; $('perr').hidden = true;
   }
-  // 回傳 true＝改成 0，已自動設為已售完
+  // 回傳要給業代看的提示（改成 0 自動設為已售完、超過上限沒有改），沒有就是 ''
   function setQty(x, n) {
     P.confirmDel = false; $('perr').hidden = true;
     if (!(n >= 0)) n = x.qty;
-    if (n === 0) { P.edits[x.id] = { status: P.data.soldOut }; return true; }
+    if (n > QTY_MAX) return '數量最多 99,999 包，這次的數字沒有改，請再確認一次。';
+    if (n === 0) { P.edits[x.id] = { status: P.data.soldOut }; return '剩餘改成 0，已經自動設為「' + P.data.soldOut + '」。'; }
     if (n === x.qty) delete P.edits[x.id]; else P.edits[x.id] = { qty: n };
-    return false;
+    return '';
   }
   function updateBar() {
     var n = Object.keys(P.edits).length, note = P.tab === 'note';
@@ -1407,7 +1507,7 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
     var d = P.noteD;
     return api({ idToken: liff.getIDToken(), op: 'note', store: P.data.store.code, text: d.text, tags: d.tags.map(function (t) { return [t[0], t[1], t[2]]; }) }).then(function (res) {
       P.noteSaving = false;
-      if (!res.ok) { updateBar(); perr(errText(res.error)); return false; }
+      if (!res.ok) { updateBar(); perr(saveErr(res.error)); return false; }
       P.data.notes = { text: res.text, tags: res.tags };
       P.noteD = copyNotes(P.data.notes); P.noteDirty = false;
       var w = new Date(Date.now() + 8 * 3600000); P.noteSavedAt = pad2(w.getUTCHours()) + ':' + pad2(w.getUTCMinutes());
@@ -1442,9 +1542,9 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
     }
     if (t.hasAttribute && t.hasAttribute('data-qi')) {
       var x2 = findItem(+t.getAttribute('data-qi')); if (!x2) return;
-      var zero = setQty(x2, parseInt(t.value, 10));
+      var tip = setQty(x2, parseInt(t.value, 10));
       renderProc();
-      if (zero) perr('剩餘改成 0，已經自動設為「' + P.data.soldOut + '」。', true);
+      if (tip) perr(tip, true);
     }
   });
   $('pbody').addEventListener('input', function (e) {
@@ -1475,9 +1575,9 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
     if (b.hasAttribute('data-qd') || b.hasAttribute('data-qu')) {
       var id = +(b.getAttribute('data-qd') || b.getAttribute('data-qu')), x = findItem(id); if (!x) return;
       var e0 = P.edits[id], cur = e0 && e0.qty != null ? e0.qty : x.qty;
-      var zero = setQty(x, cur + (b.hasAttribute('data-qd') ? -1 : 1));
+      var tip = setQty(x, cur + (b.hasAttribute('data-qd') ? -1 : 1));
       renderProc();
-      if (zero) perr('剩餘改成 0，已經自動設為「' + P.data.soldOut + '」。', true);
+      if (tip) perr(tip, true);
       return;
     }
     if (b.hasAttribute('data-xedit')) { var x3 = findItem(+b.getAttribute('data-xedit')); if (x3) openXfer(x3); }
@@ -1518,10 +1618,13 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
     var x = findItem(id); if (!x) return;
     P.phBusy = true; P.ph[id] = 'up'; $('perr').hidden = true; renderProc();
     shrink(f, 1280, 0.72).then(function (b64) {
-      return api({ idToken: liff.getIDToken(), op: 'photo', store: P.data.store.code, id: id, data: b64 });
+      // 剛才沒傳成功、又選了同一張：用同一個編號，伺服器其實有存到的話不會多存一張
+      if (!P.phTry || P.phTry.id !== id || P.phTry.data !== b64) P.phTry = { id: id, data: b64, rid: newRid() };
+      return api({ idToken: liff.getIDToken(), op: 'photo', store: P.data.store.code, id: id, data: b64, rid: P.phTry.rid });
     }).then(function (res) {
       P.phBusy = false;
-      if (!res.ok) { delete P.ph[id]; renderProc(); perr(errText(res.error)); return; }
+      if (!res.ok) { delete P.ph[id]; renderProc(); perr(saveErr(res.error)); return; }
+      P.phTry = null;
       x.photos = res.photos; P.ph[id] = 'ok'; renderProc();
     }).catch(function (e) {
       P.phBusy = false; delete P.ph[id]; renderProc();
@@ -1593,6 +1696,8 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
       perr('有 ' + dels + ' 筆選了「' + P.data.deleteLabel + '」，刪除後不會再提醒。\n確定的話請再按一次「完成送出」。', true);
       return;
     }
+    var big = ids.filter(function (id) { var e = P.edits[id]; return e.qty > QTY_MAX || (e.xfer && e.xfer.qty > QTY_MAX); });
+    if (big.length) { perr('#' + big.join('、#') + ' 的數量超過 99,999 包，請改好再送出。'); return; }
     if (P.noteDirty) {   // 備註有改但還沒存：先存備註，再送出處理結果
       saveNote().then(function (ok) { if (ok) $('psubmit').onclick(); });
       return;
@@ -1605,8 +1710,12 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
       else c.status = e.status;
       return c;
     });
-    api({ idToken: liff.getIDToken(), op: 'update', store: P.data.store.code, changes: changes }).then(function (res) {
-      if (!res.ok) { failProc(errText(res.error) + (res.error === 'invalid_token' ? '\n（這次的選擇還沒送出）' : '')); return; }
+    // 內容和上一次按「完成送出」時一樣就用同一個編號（例如回應斷在路上、照提示再按一次），後端不會調撥兩次；改過內容就換新的
+    var sig = JSON.stringify(changes);
+    if (!P.rid || P.ridSig !== sig) { P.rid = newRid(); P.ridSig = sig; }
+    api({ idToken: liff.getIDToken(), op: 'update', store: P.data.store.code, changes: changes, rid: P.rid }).then(function (res) {
+      if (!res.ok) { failProc(saveErr(res.error) + (res.error === 'invalid_token' ? '\n（這次的選擇還沒送出）' : '')); return; }
+      P.rid = ''; P.ridSig = '';
       var parts = Object.keys(res.counts).map(function (k) { return k + ' ' + res.counts[k]; }).join('、');
       var text = '✔ 處理完成 ' + P.data.store.code + ' ' + P.data.store.name + '\n' + parts;
       var msg = '已儲存 ' + res.updated + ' 筆（' + parts + '）。\n' + (res.remaining ? '這家店還有 ' + res.remaining + ' 筆待處理。' : '這家店的提醒品項都處理完了 ✓');
@@ -1837,8 +1946,9 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
   }
   function subHead(title) { return '<div class="sh-hd"><button type="button" class="bk" data-ta="back" aria-label="返回">‹</button><div><b class="sh-t">' + esc(title) + '</b></div></div>'; }
   function errBox() {
-    if (T.store && pendOf(T.store) === 'fail') return '<p class="err">這家店剛才的動作還沒存到（網路不穩）。<button type="button" class="tqre2" data-ta="retry">重送</button></p>';
-    if (failN()) return (T.err ? '<p class="err">' + esc(T.err) + '</p>' : '') + '<p class="err">別家店有 ' + failN() + ' 個動作還沒存到（網路不穩）。<button type="button" class="tqre2" data-ta="retry">重送</button></p>';
+    var why = '（' + (TQ.some(function (j) { return j.st === 'fail' && j.busy; }) ? '系統正忙' : '網路不穩') + '）';
+    if (T.store && pendOf(T.store) === 'fail') return '<p class="err">這家店剛才的動作還沒存到' + why + '。<button type="button" class="tqre2" data-ta="retry">重送</button></p>';
+    if (failN()) return (T.err ? '<p class="err">' + esc(T.err) + '</p>' : '') + '<p class="err">別家店有 ' + failN() + ' 個動作還沒存到' + why + '。<button type="button" class="tqre2" data-ta="retry">重送</button></p>';
     return T.err ? '<p class="err">' + esc(T.err) + '</p>' : '';
   }
   function isBusy() { return !!(T.busy || (T.store && pendOf(T.store))); }   // 這家店還有動作在存：先不能再按
@@ -2147,13 +2257,19 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
     var codes = [j.store].concat(j.to ? [j.to] : []);
     api(req).then(function (res) {
       if (!res.ok && (res.error === 'invalid_token' || res.error === 'not_bound')) { TQ = []; fatal(errText(res.error)); return; }
+      // 系統忙（拿不到鎖）：和網路斷掉一樣留著，按「重送」再送同一個動作；連三次都不行才照「伺服器沒收」處理
+      if (!res.ok && isBusyErr(res.error) && (j.busy = (j.busy || 0) + 1) < 3) {
+        j.st = 'fail';
+        if (T && T.data.task.id === j.task) tqShow(codes); else updateTBar();
+        return;
+      }
       TQ.shift();
       var mine = T && T.data.task.id === j.task;
       if (!res.ok) {
         // 伺服器沒收：這家店排在後面的動作是照著剛才的畫面按的，也一起取消；重新讀取整個任務
         var drop = TQ.filter(function (o) { return o.task === j.task && codes.indexOf(o.store) >= 0; }).length;
         TQ = TQ.filter(function (o) { return !(o.task === j.task && codes.indexOf(o.store) >= 0); });
-        if (mine) reloadTask(errText(res.error) + (drop ? '（這家店後面的 ' + drop + ' 個動作也沒有存，請再按一次）' : ''));
+        if (mine) reloadTask(saveErr(res.error) + (drop ? '（這家店後面的 ' + drop + ' 個動作也沒有存，請再按一次）' : ''));
       } else {
         TLOG.lines.push(res.msg);
         if (TLOG.ids.indexOf(j.task) < 0) TLOG.ids.push(j.task);
@@ -2163,7 +2279,7 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
       }
       tqPump();
     }).catch(function () {
-      j.st = 'fail';
+      j.st = 'fail'; j.busy = 0;
       if (T && T.data.task.id === j.task) tqShow(codes); else updateTBar();
     });
   }
@@ -2307,6 +2423,7 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
   var SV = null;   // { kind:'prog'|'pc', data, tab, open, busy, trend:{}, form:{} }
   var SV_ERR = { locked: '這一輪已經結束，或任務已過結束日，不能再填了。', no_task: '找不到這個活動或任務，或還沒開始。\n請回聊天室按「任務・進度」看目前的清單。', exp_sum: '效期的包數加起來要等於剩餘包數，請檢查後再送出。' };
   function svErr(code) { return SV_ERR[code] || errText(code); }
+  function svSaveErr(code) { return SV_ERR[code] || saveErr(code); }
   function svMd(s) { var m = /(\d{4})\/(\d{1,2})\/(\d{1,2})/.exec(String(s || '')); return m ? (+m[2]) + '/' + (+m[3]) : ''; }
   function svShow() { status.hidden = true; form.hidden = true; $('fbar').hidden = true; $('sv').hidden = false; $('svbar').hidden = false; }
   function svBarPct(p) { return '<div class="tk-bar"><i style="width:' + Math.max(0, Math.min(100, p)) + '%"></i></div>'; }
@@ -2479,7 +2596,7 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
     var btn = document.querySelector('[data-pcsave]'); if (btn) { btn.disabled = true; btn.textContent = '儲存中…'; }
     api({ idToken: liff.getIDToken(), op: 'pcact', task: SV.data.task.id, store: code, rows: rows }).then(function (res) {
       SV.busy = false;
-      if (!res.ok) { if (btn) { btn.disabled = false; btn.textContent = '再試一次'; } svPcErr(svErr(res.error)); return; }
+      if (!res.ok) { if (btn) { btn.disabled = false; btn.textContent = '再試一次'; } svPcErr(svSaveErr(res.error)); return; }
       SV.data = res; SV.form = {}; SV.open = null;
       if (!res.stores.some(function (x) { return !x.done; })) SV.tab = 'done';
       svRenderPc(); toast(s.name + ' 已存好');
@@ -2756,7 +2873,7 @@ var API_URL = 'https://script.google.com/macros/s/AKfycbw_mFv9HWZi4V3majq1DkemHf
       SV.busy = false;
       if (!res.ok) {
         if (res.error === 'rs_state') { api({ idToken: liff.getIDToken(), op: 'rs', task: SV.data.task.id }).then(function (r2) { if (r2.ok) { SV.data = r2; SV.mode = ''; var x = rsStore(code); if (x) SV.tab = rsTabOf(x); rsRender(); } rsErr(res.msg || ''); if (!$('rserr')) toast(res.msg || ''); }); return; }
-        if (btn) { btn.disabled = false; btn.textContent = '再試一次'; } rsErr(svErr(res.error)); return;
+        if (btn) { btn.disabled = false; btn.textContent = '再試一次'; } rsErr(svSaveErr(res.error)); return;
       }
       SV.data = res; SV.mode = '';
       if (kind === 'visit') { var sx = rsStore(code); SV.open = sx ? code : null; SV.tab = sx ? rsTabOf(sx) : ''; rsRender(); toast(res.msg || (s.name + ' 已存好')); return; }   // 拜訪盤點：留在這家店
